@@ -8,6 +8,11 @@ class PluginPaypalvaultCallback extends PluginCallback
 
     public function processCallback()
     {
+        // Execute PluginCallback::processCallback() first
+        if (!parent::processCallback()) {
+            return;
+        }
+
         $this->api = new PayPalVaultAPI();
 
         CE_Lib::log(4, 'Paypal callback invoked');
