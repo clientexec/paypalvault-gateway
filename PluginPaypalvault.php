@@ -91,7 +91,12 @@ class PluginPaypalvault extends GatewayPlugin
             //- Process Credit Card Payments
             //- Process Invoices
             //- Credit Card Payments Processor
-            if (in_array($_REQUEST['action'], array('processinvoice', 'actoninvoice', 'executeservice'))) {
+            // cron.php sets $_GET['action'] after $_REQUEST is built, so also check RUNNING_SERVICE_SCRIPT.
+            // Without it, a scheduled run would redirect to PayPal and exit, skipping the rest of the run.
+            // library/constants.php always defines RUNNING_SERVICE_SCRIPT (false outside cron), so check its value.
+            $action = $_REQUEST['action'] ?? ($_GET['action'] ?? '');
+            $isServiceRun = defined('RUNNING_SERVICE_SCRIPT') && RUNNING_SERVICE_SCRIPT;
+            if ($isServiceRun || in_array($action, array('processinvoice', 'actoninvoice', 'executeservice'), true)) {
                 return $this->user->lang('Billing Profile ID not available.');
             }
 
@@ -100,14 +105,13 @@ class PluginPaypalvault extends GatewayPlugin
         }
 
         $this->api = new PayPalVaultAPI();
-        $order = $this->api->createVaultedOrder($params, $vaultId);
-        $this->api->processOrder($params, $order);
+        return $this->api->chargeVault($params, $vaultId);
     }
 
     public function createVaultSetupToken($params)
     {
         $returnUrl = $this->getCallbackUrl($params);
-        $cancelUrl = $params['invoiceviewURLCancel'];
+        $cancelUrl = $this->getCancelUrl($params);
 
         $this->api = new PayPalVaultAPI();
         $setup = $this->api->createVaultSetupToken($params, $returnUrl, $cancelUrl);
@@ -129,6 +133,9 @@ class PluginPaypalvault extends GatewayPlugin
             throw new CE_Exception('Unable to locate PayPal approval URL for vaulting.');
         }
 
+        // Register the webhook that settles pending payments, like the PayPal plugin does
+        $this->api->ensureWebhookQuietly();
+
         if (isset($params['location']) && $params['location'] == 'updateGatewayInformation') {
             return array(
                 'error'  => false,
@@ -145,9 +152,39 @@ class PluginPaypalvault extends GatewayPlugin
     {
         $this->api = new PayPalVaultAPI();
 
-        $this->api->refundOrder($params);
+        $cPlugin = new Plugin($params['invoiceNumber'], 'paypalvault', $this->user);
+        $cPlugin->setAmount($params['invoiceTotal']);
+        $cPlugin->setAction('refund');
+
+        try {
+            $refund = $this->api->refundOrder($params);
+        } catch (Exception $e) {
+            $error = $this->user->lang('There was an error performing this operation.') . ' ' . $e->getMessage();
+            CE_Lib::log(4, 'PayPal Vault refund error: ' . $e->getMessage());
+            $cPlugin->PaymentRejected($error);
+            return $error;
+        }
+
+        $amount = $refund['AMOUNT'];
+        if ($amount === null) {
+            // PayPal did not return the refunded amount; fall back to the captured amount.
+            CE_Lib::log(4, 'PayPal Vault refund response has no amount; assuming the captured amount was refunded.');
+            $amount = $params['invoiceTotal'];
+        }
+        $amount = sprintf('%01.2f', round((float)$amount, 2));
+
+        $cPlugin->setAmount($amount);
+        $cPlugin->setTransactionID($refund['REFUND_ID']);
+
+        if ($refund['STATUS'] === 'PENDING') {
+            $transaction = "PayPal Vault refund of {$amount} is pending at PayPal. (Refund ID: {$refund['REFUND_ID']})";
+        } else {
+            $transaction = "PayPal Vault refund of {$amount} was successfully processed. (Refund ID: {$refund['REFUND_ID']})";
+        }
+        $cPlugin->PaymentAccepted($amount, $transaction, $refund['REFUND_ID']);
+
         return [
-            'AMOUNT' => $params['invoiceTotal']
+            'AMOUNT' => $amount
         ];
     }
 
@@ -157,23 +194,52 @@ class PluginPaypalvault extends GatewayPlugin
         $pluginFolder = basename(dirname(__FILE__));
         $callbackURL = $base . 'plugins/gateways/' . $pluginFolder . '/callback.php';
 
-        $additionalParams = '';
+        $clientId = isset($params['CustomerID']) ? (string) $params['CustomerID'] : '';
+        $invoiceId = isset($params['invoiceNumber']) ? (string) $params['invoiceNumber'] : '';
+        $isSignup = !empty($params['isSignup']);
 
-        if (isset($params['invoiceNumber'])) {
-            $additionalParams .= '?invoiceId=' . urlencode($params['invoiceNumber']);
+        $query = array();
+        if ($invoiceId !== '') {
+            $query['invoiceId'] = $invoiceId;
         }
+        $query['clientId'] = $clientId;
+        if ($isSignup) {
+            $query['isSignup'] = 1;
+        }
+        // The callback is public, so sign the values it trusts. The timestamp makes the link expire.
+        $timestamp = time();
+        $query['ts'] = $timestamp;
+        $api = new PayPalVaultAPI();
+        $query['sig'] = $api->getCallbackSignature($clientId, $invoiceId, $isSignup, $timestamp);
 
-        if (isset($params['CustomerID'])) {
-            if ($additionalParams == '') {
-                $additionalParams .= '?';
-            } else {
-                $additionalParams .= '&';
+        return $callbackURL . '?' . http_build_query($query);
+    }
+
+    /**
+     * Where PayPal sends the client when they cancel the approval.
+     *
+     * @param array $params Payment parameters.
+     *
+     * @return string
+     */
+    private function getCancelUrl($params)
+    {
+        $clientExecURL = rtrim($params['clientExecURL'], '/');
+
+        if (!empty($params['isSignup'])) {
+            $signupCompletionUrl = (string) $this->settings->get('Signup Completion URL');
+            if ($signupCompletionUrl !== '') {
+                return $signupCompletionUrl;
             }
 
-            $additionalParams .= 'clientId=' . urlencode($params['CustomerID']);
+            return $clientExecURL . '/order.php?step=3';
         }
 
-        return $callbackURL.$additionalParams;
+        if (isset($params['invoiceviewURLCancel']) && $params['invoiceviewURLCancel'] !== '') {
+            return $params['invoiceviewURLCancel'];
+        }
+
+        return $clientExecURL . '/index.php?fuse=clients&controller=userprofile&view=paymentmethod';
     }
 
     private function getVaultIdForThisPlugin($params)
